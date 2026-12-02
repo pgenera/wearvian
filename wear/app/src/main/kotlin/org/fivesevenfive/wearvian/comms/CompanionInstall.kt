@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.wear.remote.interactions.RemoteActivityHelper
 import com.google.android.gms.wearable.CapabilityClient
 import com.google.android.gms.wearable.Wearable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
@@ -46,8 +47,9 @@ enum class CompanionStatus {
 class CompanionInstall(private val context: Context) {
 
     /**
-     * Never throws. Uses FILTER_ALL so a companion on a phone that is momentarily out of reach still
-     * counts as installed: enrollment then reports the phone as unreachable, which is the truth.
+     * Never throws (except cancellation). Uses FILTER_ALL so a companion on a phone that is
+     * momentarily out of reach still counts as installed: enrollment then reports the phone as
+     * unreachable, which is the truth.
      */
     suspend fun status(): CompanionStatus = runCatching {
         withTimeoutOrNull(QUERY_TIMEOUT_MS) {
@@ -57,7 +59,7 @@ class CompanionInstall(private val context: Context) {
             CompanionStatus.classify(connected.size, capable.nodes.size)
                 .also { logi("companion status=$it connected=${connected.size} capable=${capable.nodes.size}") }
         } ?: CompanionStatus.UNKNOWN.also { logw("companion status query timed out") }
-    }.onFailure { logw("companion status query failed", it) }
+    }.onFailure { if (it is CancellationException) throw it; logw("companion status query failed", it) }
         .getOrDefault(CompanionStatus.UNKNOWN)
 
     /**
@@ -65,6 +67,11 @@ class CompanionInstall(private val context: Context) {
      * phone accepted the request. Fails on phones without the Play Store (e.g. an iPhone).
      */
     suspend fun openPlayStoreOnPhone(): Boolean = runCatching {
+        withTimeoutOrNull(OPEN_TIMEOUT_MS) { open() } ?: false.also { logw("openPlayStoreOnPhone timed out") }
+    }.onFailure { if (it is CancellationException) throw it; logw("openPlayStoreOnPhone failed", it) }
+        .getOrDefault(false)
+
+    private suspend fun open(): Boolean {
         val nodes = Wearable.getNodeClient(context).connectedNodes.await()
         val node = nodes.firstOrNull { it.isNearby } ?: nodes.firstOrNull()
         if (node == null) {
@@ -77,15 +84,13 @@ class CompanionInstall(private val context: Context) {
         val helper = RemoteActivityHelper(context, DIRECT)
         val future = helper.startRemoteActivity(intent, node.id)
         // The future completes once the phone has the request; get() rethrows its failure.
-        val ok = withTimeoutOrNull(OPEN_TIMEOUT_MS) {
-            suspendCancellableCoroutine { cont ->
-                future.addListener({ cont.resume(runCatching { future.get() }.isSuccess) }, DIRECT)
-                cont.invokeOnCancellation { future.cancel(false) }
-            }
-        } ?: false
+        val ok = suspendCancellableCoroutine { cont ->
+            future.addListener({ cont.resume(runCatching { future.get() }.isSuccess) }, DIRECT)
+            cont.invokeOnCancellation { future.cancel(false) }
+        }
         logi("openPlayStoreOnPhone: node=${node.id} ok=$ok")
-        ok
-    }.onFailure { logw("openPlayStoreOnPhone failed", it) }.getOrDefault(false)
+        return ok
+    }
 
     private companion object {
         /** The companion shares the watch app's applicationId (one Play listing), so this is its page. */

@@ -27,7 +27,7 @@ import java.util.UUID
 class CompanionEnrollmentClient(private val context: Context) {
 
     class NoCompanionException :
-        Exception("No phone with the wearvian companion app was found. Install it and open it.")
+        Exception("Couldn't reach your phone. Make sure it's connected and has wearvian installed.")
 
     private val pending = PendingEnrollmentRequests(context)
 

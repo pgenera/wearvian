@@ -74,6 +74,9 @@ data class SetupUiState(
 /** Minimum time a command tap throbs, so a fast live-session send still visibly registers. */
 private const val COMMAND_MIN_INFLIGHT_MS = 600L
 
+/** Wait before re-checking a companion capability that looked missing (sync can lag). */
+private const val CAPABILITY_RECHECK_MS = 2_000L
+
 /** Drives the full enroll -> pair -> presence flow and exposes UI state. */
 class SetupViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -84,6 +87,13 @@ class SetupViewModel(app: Application) : AndroidViewModel(app) {
     private val companionInstall = CompanionInstall(app)
     /** The running enrollment request (or stored-result pickup); null/inactive when idle. */
     private var enrollJob: Job? = null
+    /** Checking whether the phone has the companion, before any request is sent. */
+    private var checkJob: Job? = null
+    /** Opening the companion's Play Store listing on the phone. */
+    private var openJob: Job? = null
+    /** The running request went out without the companion's capability ("It's installed"), so it may
+     *  have reached a phone with nothing to answer it. Re-sent when the capability shows up. */
+    private var sentWithoutCapability = false
 
     private val _state = mutableStateOf(SetupUiState())
     val state: State<SetupUiState> get() = _state
@@ -93,9 +103,19 @@ class SetupViewModel(app: Application) : AndroidViewModel(app) {
      * "Get the phone app" screen is up: carry on with setup without another tap.
      */
     private val companionListener = CapabilityClient.OnCapabilityChangedListener { info ->
-        if (info.nodes.isNotEmpty() && _state.value.phase == Phase.NEEDS_COMPANION) {
-            logi("companion capability appeared — continuing setup")
-            startEnrollment()
+        if (info.nodes.isEmpty()) return@OnCapabilityChangedListener
+        when {
+            _state.value.phase == Phase.NEEDS_COMPANION -> {
+                logi("companion capability appeared — continuing setup")
+                checkJob?.cancel()
+                sendEnrollmentRequest(withoutCapability = false)
+            }
+            _state.value.phase == Phase.AWAITING_COMPANION && sentWithoutCapability && enrollJob?.isActive == true -> {
+                // The earlier request may have gone to a phone that couldn't answer it yet: send again.
+                logi("companion capability appeared after a request without it — re-sending")
+                enrollJob?.cancel()
+                sendEnrollmentRequest(withoutCapability = false)
+            }
         }
     }
 
@@ -126,7 +146,7 @@ class SetupViewModel(app: Application) : AndroidViewModel(app) {
     fun refresh() {
         // An enrollment request is still waiting on the phone: keep "Check your phone" up rather
         // than flipping back to "Set up" (which would let a second request start).
-        if (enrollJob?.isActive == true) {
+        if (enrollJob?.isActive == true || checkJob?.isActive == true) {
             logi("refresh: enrollment in progress — leaving phase=${_state.value.phase}")
             return
         }
@@ -171,14 +191,48 @@ class SetupViewModel(app: Application) : AndroidViewModel(app) {
      * The watch generates its keypair and sends only the public key; the phone
      * performs the Rivian cloud login + EnrollPhone and returns the VAS IDs.
      */
-    fun startEnrollment() = enroll(checkCompanion = true, openStoreIfMissing = _state.value.phase != Phase.NEEDS_COMPANION)
+    fun startEnrollment() {
+        if (enrollJob?.isActive == true || checkJob?.isActive == true) {
+            logi("startEnrollment: already in progress — ignoring")
+            return
+        }
+        // From "Set up": open the Play Store if the companion is missing. Re-checks on the
+        // get-the-phone-app screen (coming back to the app) don't open it again.
+        val fromSetup = _state.value.phase != Phase.NEEDS_COMPANION
+        if (fromSetup) _state.value = SetupUiState(Phase.LOADING, detail = "Checking your phone…")
+        logi("startEnrollment: checking for the companion (fromSetup=$fromSetup)")
+        checkJob = viewModelScope.launch {
+            if (companionMissing()) {
+                logi("startEnrollment: companion not installed on the phone — not sending a request")
+                showNeedsCompanion(opened = null)
+                if (fromSetup) openCompanionInPlayStore()
+            } else {
+                sendEnrollmentRequest(withoutCapability = false)
+            }
+        }
+    }
 
-    /** "Try anyway" on the get-the-phone-app screen: the capability can lag a fresh install, so send regardless. */
-    fun startEnrollmentAnyway() = enroll(checkCompanion = false, openStoreIfMissing = false)
+    /**
+     * A connected phone with no companion capability. Capability sync can lag (fresh pairing,
+     * sideload, cloud relay), so a first "missing" is checked once more before believing it. No
+     * phone, or a failed query, is not "missing": enrollment goes ahead and reports what's wrong.
+     */
+    private suspend fun companionMissing(): Boolean {
+        if (companionInstall.status() != CompanionStatus.NOT_INSTALLED) return false
+        delay(CAPABILITY_RECHECK_MS)
+        return companionInstall.status() == CompanionStatus.NOT_INSTALLED
+    }
 
-    /** Open the companion's Play Store listing on the phone again (button on the get-the-phone-app screen). */
+    /** "It's installed" on the get-the-phone-app screen: the capability can lag a fresh install, so send regardless. */
+    fun startEnrollmentAnyway() {
+        checkJob?.cancel()
+        sendEnrollmentRequest(withoutCapability = true)
+    }
+
+    /** Open the companion's Play Store listing on the phone (automatically, or the button on the get-the-phone-app screen). */
     fun openCompanionInPlayStore() {
-        viewModelScope.launch {
+        if (openJob?.isActive == true) return
+        openJob = viewModelScope.launch {
             val opened = companionInstall.openPlayStoreOnPhone()
             // Setup may have moved on meanwhile (the companion showed up): don't pull it back.
             if (_state.value.phase == Phase.NEEDS_COMPANION) showNeedsCompanion(opened)
@@ -188,31 +242,21 @@ class SetupViewModel(app: Application) : AndroidViewModel(app) {
     private fun showNeedsCompanion(opened: Boolean?) {
         val detail = when (opened) {
             true -> "Install wearvian from the Play Store on your phone, then open it."
-            false -> "Couldn't reach your phone. Install wearvian from its Play Store."
+            false -> "Couldn't open the Play Store on your phone. Install wearvian from it yourself."
             null -> _state.value.detail.takeIf { _state.value.phase == Phase.NEEDS_COMPANION }
         }
         _state.value = SetupUiState(Phase.NEEDS_COMPANION, detail = detail)
     }
 
-    /**
-     * Before talking to the companion, make sure the phone has it ([checkCompanion]). A connected
-     * phone without it gets the get-the-phone-app screen (and its Play Store listing opened, when
-     * [openStoreIfMissing]) instead of a request nobody will answer. No phone, or a failed query,
-     * goes ahead as before, so enrollment reports what's wrong.
-     */
-    private fun enroll(checkCompanion: Boolean, openStoreIfMissing: Boolean) {
+    /** Send the enrollment request to the companion and wait for its answer. */
+    private fun sendEnrollmentRequest(withoutCapability: Boolean) {
         if (enrollJob?.isActive == true) {
-            logi("startEnrollment: already in progress — ignoring")
+            logi("sendEnrollmentRequest: already in progress — ignoring")
             return
         }
-        logi("startEnrollment: begin (checkCompanion=$checkCompanion)")
+        logi("sendEnrollmentRequest: begin (withoutCapability=$withoutCapability)")
+        sentWithoutCapability = withoutCapability
         enrollJob = viewModelScope.launch {
-            if (checkCompanion && companionInstall.status() == CompanionStatus.NOT_INSTALLED) {
-                logi("startEnrollment: companion not installed on the phone — not sending a request")
-                showNeedsCompanion(opened = null)
-                if (openStoreIfMissing) showNeedsCompanion(opened = companionInstall.openPlayStoreOnPhone())
-                return@launch
-            }
             try {
                 _state.value = SetupUiState(
                     Phase.AWAITING_COMPANION,
@@ -421,6 +465,8 @@ class SetupViewModel(app: Application) : AndroidViewModel(app) {
         settings.keyArmed = false
         PresenceService.stop(getApplication())
         enrollJob?.cancel()
+        checkJob?.cancel()
+        openJob?.cancel()
         companion.forgetOutstanding()
         store.clear()
         SharedSecretCache.clear()
@@ -457,6 +503,8 @@ class SetupViewModel(app: Application) : AndroidViewModel(app) {
         settings.keyArmed = false
         PresenceService.stop(getApplication())
         enrollJob?.cancel()
+        checkJob?.cancel()
+        openJob?.cancel()
         companion.forgetOutstanding() // a late result would name the deleted key
         store.clear()
         clearVehicleState()

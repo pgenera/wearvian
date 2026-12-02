@@ -90,9 +90,20 @@ class KeyTileService : TileService() {
     override fun onTileRequest(
         requestParams: RequestBuilders.TileRequest,
     ): ListenableFuture<Tile> {
+        val settings = SettingsStore(this)
+        val clickNonce = requestParams.currentState.keyToValueMapping[CLICK_NONCE_KEY]
+            ?.takeIf { it.hasIntValue() }?.intValue
         val enrollment = EnrollmentStore(this).load()
-        // Not set up: no commands to offer (and a tap replayed from an older render must not fire).
-        if (enrollment?.bonded != true) return immediate(tileOf(setupLayout(requestParams)))
+        // Not set up: no commands to offer. A command tap from an older render (before a reset, or a
+        // tile cached before setup) is consumed here, not fired: otherwise the platform replays its
+        // state on the first refresh after pairing and the nonce guard below would see it as fresh.
+        if (enrollment?.bonded != true) {
+            if (clickNonce != null && clickNonce != settings.lastTileClickNonce) {
+                settings.lastTileClickNonce = clickNonce
+                DebugLog.add("tile: ${requestParams.currentState.lastClickableId} ignored — not set up")
+            }
+            return immediate(tileOf(setupLayout(requestParams)))
+        }
         // Rear closure depends on body style: R1T tailgate (open only) vs R1S hatch (open+close).
         // forceR1t is the debug test override (Settings page); honored here so the tile matches the app.
         val isTruck = VehicleModel.fromVin(enrollment.vin).isTruck ||
@@ -107,9 +118,6 @@ class KeyTileService : TileService() {
         // clickable's nonce differs from the last one we consumed. Covers both platform behaviours —
         // if a refresh clears the state, clickNonce is null and we skip; if it re-delivers the stale
         // state, the nonce matches what we already handled and we skip.
-        val settings = SettingsStore(this)
-        val clickNonce = requestParams.currentState.keyToValueMapping[CLICK_NONCE_KEY]
-            ?.takeIf { it.hasIntValue() }?.intValue
         val freshTap = clickNonce != null && clickNonce != settings.lastTileClickNonce
         // Diagnostic: if a refresh re-delivers a command clickable we've already handled (or with no
         // fresh nonce), we're seeing the replay bug in the wild — log it so the debug console proves

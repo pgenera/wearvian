@@ -182,7 +182,6 @@ class MainActivity : ComponentActivity() {
                 val keepAwake = state.phase in setOf(
                     Phase.LOADING,
                     Phase.NEEDS_SETUP,
-                    Phase.NEEDS_COMPANION,
                     Phase.AWAITING_COMPANION,
                     Phase.ENROLLED,
                     Phase.PAIRING,
