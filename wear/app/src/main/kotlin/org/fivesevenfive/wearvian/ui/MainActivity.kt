@@ -182,6 +182,7 @@ class MainActivity : ComponentActivity() {
                 val keepAwake = state.phase in setOf(
                     Phase.LOADING,
                     Phase.NEEDS_SETUP,
+                    Phase.NEEDS_COMPANION,
                     Phase.AWAITING_COMPANION,
                     Phase.ENROLLED,
                     Phase.PAIRING,
@@ -229,6 +230,8 @@ class MainActivity : ComponentActivity() {
                             state = state,
                             onRefresh = vm::refresh,
                             onSetup = vm::startEnrollment,
+                            onOpenPlayStore = vm::openCompanionInPlayStore,
+                            onSetupAnyway = vm::startEnrollmentAnyway,
                             onPair = ::pairWhenPermitted,
                             onTogglePresence = vm::setPresence,
                             onCommand = vm::sendCommand,

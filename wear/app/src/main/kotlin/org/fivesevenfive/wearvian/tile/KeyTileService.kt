@@ -13,6 +13,8 @@ import androidx.wear.protolayout.LayoutElementBuilders.Image
 import androidx.wear.protolayout.LayoutElementBuilders.Row
 import androidx.wear.protolayout.LayoutElementBuilders.Spacer
 import androidx.wear.protolayout.LayoutElementBuilders.VERTICAL_ALIGN_CENTER
+import androidx.wear.protolayout.LayoutElementBuilders
+import androidx.wear.protolayout.ModifiersBuilders
 import androidx.wear.protolayout.ModifiersBuilders.Clickable
 import androidx.wear.protolayout.StateBuilders
 import androidx.wear.protolayout.expression.AppDataKey
@@ -24,6 +26,8 @@ import androidx.wear.protolayout.ResourceBuilders.Resources
 import androidx.wear.protolayout.TimelineBuilders.Timeline
 import androidx.wear.protolayout.material.Button
 import androidx.wear.protolayout.material.ButtonColors
+import androidx.wear.protolayout.material.Text
+import androidx.wear.protolayout.material.Typography
 import androidx.wear.tiles.EventBuilders
 import androidx.wear.tiles.RequestBuilders
 import androidx.wear.tiles.TileBuilders.Tile
@@ -74,6 +78,9 @@ import kotlin.random.Random
  * in-process [VehicleStatus] (same process as the presence service / app), so the tile reflects
  * whatever the app would show.
  *
+ * Until the watch is set up (enrolled AND bonded with a vehicle) the commands can't work, so the
+ * tile shows only the key and "Tap to set up", which opens the app's setup flow ([setupLayout]).
+ *
  * Command dispatch goes through [CommandDispatcher] (the same path the app uses) on a
  * process-lifetime scope so it survives this service instance being recycled between
  * tile requests. See docs/passive-entry-protocol.md.
@@ -83,9 +90,12 @@ class KeyTileService : TileService() {
     override fun onTileRequest(
         requestParams: RequestBuilders.TileRequest,
     ): ListenableFuture<Tile> {
+        val enrollment = EnrollmentStore(this).load()
+        // Not set up: no commands to offer (and a tap replayed from an older render must not fire).
+        if (enrollment?.bonded != true) return immediate(tileOf(setupLayout(requestParams)))
         // Rear closure depends on body style: R1T tailgate (open only) vs R1S hatch (open+close).
         // forceR1t is the debug test override (Settings page); honored here so the tile matches the app.
-        val isTruck = VehicleModel.fromVin(EnrollmentStore(this).load()?.vin.orEmpty()).isTruck ||
+        val isTruck = VehicleModel.fromVin(enrollment.vin).isTruck ||
             SettingsStore(this).forceR1t
         // A LoadAction reloads the tile and reports the tapped element as lastClickableId — but so
         // do REFRESHES (scroll-into-view, our TileRefresher.requestUpdate on 0x1c state changes),
@@ -196,11 +206,57 @@ class KeyTileService : TileService() {
             .addContent(grid)
             .build()
 
-        val tile = Tile.Builder()
+        return immediate(tileOf(layout))
+    }
+
+    private fun tileOf(layout: LayoutElementBuilders.LayoutElement): Tile =
+        Tile.Builder()
             .setResourcesVersion(RESOURCES_VERSION)
             .setTileTimeline(Timeline.fromLayoutElement(layout))
             .build()
-        return immediate(tile)
+
+    /** No keys yet: the key (opens the app, where setup starts) above a short prompt. */
+    private fun setupLayout(requestParams: RequestBuilders.TileRequest): LayoutElementBuilders.LayoutElement {
+        val cfg = requestParams.deviceConfiguration
+        val dim = minOf(cfg.screenWidthDp, cfg.screenHeightDp).toFloat().let { if (it > 0f) it else FALLBACK_DIM }
+        val keyBtn = dim * KEY_BTN_FRAC
+        fun openApp(id: String) = Clickable.Builder()
+            .setId(id)
+            .setOnClick(
+                ActionBuilders.LaunchAction.Builder()
+                    .setAndroidActivity(
+                        ActionBuilders.AndroidActivity.Builder()
+                            .setPackageName(packageName)
+                            .setClassName(MainActivity::class.java.name)
+                            .build(),
+                    )
+                    .build(),
+            )
+            .build()
+        val key = Button.Builder(this, openApp(ID_SETUP))
+            .setCustomContent(iconElement(ICON_KEY, keyBtn * KEY_ICON_FRAC, WHITE))
+            .setSize(dp(keyBtn))
+            .setButtonColors(ButtonColors(BTN_BG, WHITE))
+            .build()
+        val prompt = Text.Builder(this, "Tap to set up")
+            .setTypography(Typography.TYPOGRAPHY_CAPTION1)
+            .setColor(argb(WHITE))
+            .setMaxLines(2)
+            .build()
+        val column = Column.Builder()
+            .setHorizontalAlignment(HORIZONTAL_ALIGN_CENTER)
+            .setModifiers(ModifiersBuilders.Modifiers.Builder().setClickable(openApp(ID_SETUP_AREA)).build())
+            .addContent(key)
+            .addContent(Spacer.Builder().setHeight(dp(dim * SETUP_GAP_FRAC)).build())
+            .addContent(prompt)
+            .build()
+        return Box.Builder()
+            .setWidth(expand())
+            .setHeight(expand())
+            .setHorizontalAlignment(HORIZONTAL_ALIGN_CENTER)
+            .setVerticalAlignment(VERTICAL_ALIGN_CENTER)
+            .addContent(column)
+            .build()
     }
 
     override fun onTileResourcesRequest(
@@ -312,7 +368,7 @@ class KeyTileService : TileService() {
         val visit = ActiveCommandManager.tileEntered()
         val ctx = applicationContext
         scope.launch {
-            val enrollment = EnrollmentStore(ctx).load() ?: return@launch
+            val enrollment = EnrollmentStore(ctx).load()?.takeIf { it.bonded } ?: return@launch
             if (WatchLock.isLocked(ctx)) {
                 SharedSecretCache.clear() // a locked reading: drop the secret too
                 return@launch
@@ -334,8 +390,8 @@ class KeyTileService : TileService() {
     }
 
     private fun dispatch(code: Int, label: String) {
-        val enrollment = EnrollmentStore(this).load() ?: run {
-            DebugLog.add("tile: $label ignored — not enrolled"); return
+        val enrollment = EnrollmentStore(this).load()?.takeIf { it.bonded } ?: run {
+            DebugLog.add("tile: $label ignored — not set up"); return
         }
         logi("tile: dispatch $label")
         DebugLog.add("tile: $label tapped")
@@ -369,6 +425,8 @@ class KeyTileService : TileService() {
         // for write and read so AppDataKey equality matches.
         val CLICK_NONCE_KEY = AppDataKey<DynamicInt32>("wv_tile_click_nonce")
         const val ID_KEY = "key"
+        const val ID_SETUP = "setup"
+        const val ID_SETUP_AREA = "setup_area"
         const val ID_UNLOCK = "cmd_unlock"
         const val ID_LOCK = "cmd_lock"
         const val ID_FRUNK_OPEN = "cmd_frunk_open"
@@ -399,6 +457,7 @@ class KeyTileService : TileService() {
         const val MID_GAP_FRAC = 0.03f
         const val TOP_GAP_FRAC = 0.018f
         const val ROW_GAP_FRAC = 0.012f
+        const val SETUP_GAP_FRAC = 0.04f
 
         // Process-lifetime scope so a queued command survives the TileService instance
         // being torn down between requests (BLE send takes a few seconds).

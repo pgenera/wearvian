@@ -177,6 +177,8 @@ dependencies {
 
     // Wear OS Data Layer: receive enrollment from the companion phone app.
     implementation("com.google.android.gms:play-services-wearable:18.2.0")
+    // RemoteActivityHelper: open the companion's Play Store listing on the phone when it isn't installed.
+    implementation("androidx.wear:wear-remote-interactions:1.1.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")
 

@@ -7,6 +7,8 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.android.gms.wearable.CapabilityClient
+import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +20,8 @@ import org.fivesevenfive.wearvian.ble.CommandDispatcher
 import org.fivesevenfive.wearvian.ble.CommandOutcome
 import org.fivesevenfive.wearvian.ble.PairingManager
 import org.fivesevenfive.wearvian.comms.CompanionEnrollmentClient
+import org.fivesevenfive.wearvian.comms.CompanionInstall
+import org.fivesevenfive.wearvian.comms.CompanionStatus
 import org.fivesevenfive.wearvian.comms.EnrollmentContract
 import org.fivesevenfive.wearvian.complication.ComplicationRefresher
 import org.fivesevenfive.wearvian.crypto.KeyManager
@@ -39,7 +43,7 @@ import org.fivesevenfive.wearvian.util.loge
 import org.fivesevenfive.wearvian.util.logi
 import org.fivesevenfive.wearvian.util.logw
 
-enum class Phase { LOADING, NEEDS_SETUP, AWAITING_COMPANION, ENROLLED, PAIRING, BONDED, ERROR }
+enum class Phase { LOADING, NEEDS_SETUP, NEEDS_COMPANION, AWAITING_COMPANION, ENROLLED, PAIRING, BONDED, ERROR }
 
 data class SetupUiState(
     val phase: Phase = Phase.LOADING,
@@ -77,13 +81,28 @@ class SetupViewModel(app: Application) : AndroidViewModel(app) {
     private val settings = SettingsStore(app)
     private val keyManager = KeyManager()
     private val companion = CompanionEnrollmentClient(app)
+    private val companionInstall = CompanionInstall(app)
     /** The running enrollment request (or stored-result pickup); null/inactive when idle. */
     private var enrollJob: Job? = null
 
     private val _state = mutableStateOf(SetupUiState())
     val state: State<SetupUiState> get() = _state
 
+    /**
+     * The companion app appearing on the phone (installed from the Play Store we opened) while the
+     * "Get the phone app" screen is up: carry on with setup without another tap.
+     */
+    private val companionListener = CapabilityClient.OnCapabilityChangedListener { info ->
+        if (info.nodes.isNotEmpty() && _state.value.phase == Phase.NEEDS_COMPANION) {
+            logi("companion capability appeared — continuing setup")
+            startEnrollment()
+        }
+    }
+
     init {
+        runCatching {
+            Wearable.getCapabilityClient(app).addListener(companionListener, EnrollmentContract.CAP_PHONE)
+        }.onFailure { logw("companion capability listener not registered", it) }
         logPersistentState(app) // log all persisted state + the transient switch on app startup
         // Live tri-state: when the presence service starts/stops or flips active↔passive (auto-
         // idle, or the proximity watch reviving it), reflect it on the BONDED screen without
@@ -115,6 +134,12 @@ class SetupViewModel(app: Application) : AndroidViewModel(app) {
         // Log key presence on every launch so persistence across app updates is
         // verifiable from logcat: enrolled+hasKey should stay true after an update.
         logi("refresh: enrolled=${e != null} hasKey=${keyManager.hasKey()} bonded=${e?.bonded} vin=${e?.vin}")
+        // Waiting for the companion to be installed: check again (returning from the phone) rather
+        // than dropping back to "Set up". Moves on to enrollment by itself once it's there.
+        if (e == null && _state.value.phase == Phase.NEEDS_COMPANION) {
+            startEnrollment()
+            return
+        }
         if (e == null) pickUpStoredResult()
         _state.value = when {
             e == null -> SetupUiState(Phase.NEEDS_SETUP)
@@ -146,13 +171,48 @@ class SetupViewModel(app: Application) : AndroidViewModel(app) {
      * The watch generates its keypair and sends only the public key; the phone
      * performs the Rivian cloud login + EnrollPhone and returns the VAS IDs.
      */
-    fun startEnrollment() {
+    fun startEnrollment() = enroll(checkCompanion = true, openStoreIfMissing = _state.value.phase != Phase.NEEDS_COMPANION)
+
+    /** "Try anyway" on the get-the-phone-app screen: the capability can lag a fresh install, so send regardless. */
+    fun startEnrollmentAnyway() = enroll(checkCompanion = false, openStoreIfMissing = false)
+
+    /** Open the companion's Play Store listing on the phone again (button on the get-the-phone-app screen). */
+    fun openCompanionInPlayStore() {
+        viewModelScope.launch {
+            val opened = companionInstall.openPlayStoreOnPhone()
+            // Setup may have moved on meanwhile (the companion showed up): don't pull it back.
+            if (_state.value.phase == Phase.NEEDS_COMPANION) showNeedsCompanion(opened)
+        }
+    }
+
+    private fun showNeedsCompanion(opened: Boolean?) {
+        val detail = when (opened) {
+            true -> "Install wearvian from the Play Store on your phone, then open it."
+            false -> "Couldn't reach your phone. Install wearvian from its Play Store."
+            null -> _state.value.detail.takeIf { _state.value.phase == Phase.NEEDS_COMPANION }
+        }
+        _state.value = SetupUiState(Phase.NEEDS_COMPANION, detail = detail)
+    }
+
+    /**
+     * Before talking to the companion, make sure the phone has it ([checkCompanion]). A connected
+     * phone without it gets the get-the-phone-app screen (and its Play Store listing opened, when
+     * [openStoreIfMissing]) instead of a request nobody will answer. No phone, or a failed query,
+     * goes ahead as before, so enrollment reports what's wrong.
+     */
+    private fun enroll(checkCompanion: Boolean, openStoreIfMissing: Boolean) {
         if (enrollJob?.isActive == true) {
             logi("startEnrollment: already in progress — ignoring")
             return
         }
-        logi("startEnrollment: begin")
+        logi("startEnrollment: begin (checkCompanion=$checkCompanion)")
         enrollJob = viewModelScope.launch {
+            if (checkCompanion && companionInstall.status() == CompanionStatus.NOT_INSTALLED) {
+                logi("startEnrollment: companion not installed on the phone — not sending a request")
+                showNeedsCompanion(opened = null)
+                if (openStoreIfMissing) showNeedsCompanion(opened = companionInstall.openPlayStoreOnPhone())
+                return@launch
+            }
             try {
                 _state.value = SetupUiState(
                     Phase.AWAITING_COMPANION,
@@ -176,6 +236,10 @@ class SetupViewModel(app: Application) : AndroidViewModel(app) {
                 _state.value = SetupUiState(Phase.ERROR, detail = detail)
             }
         }
+    }
+
+    override fun onCleared() {
+        runCatching { Wearable.getCapabilityClient(getApplication()).removeListener(companionListener) }
     }
 
     /**
@@ -233,6 +297,7 @@ class SetupViewModel(app: Application) : AndroidViewModel(app) {
                 logi("startPairing: bonded; starting presence service")
                 store.setBonded(true)
                 settings.keyArmed = true
+                TileRefresher.refresh(getApplication()) // the tile leaves its setup state
                 PresenceService.start(getApplication())
                 _state.value = SetupUiState(
                     Phase.BONDED,

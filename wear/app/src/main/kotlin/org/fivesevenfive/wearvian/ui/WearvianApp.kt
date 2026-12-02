@@ -34,6 +34,8 @@ fun WearvianApp(
     state: SetupUiState,
     onRefresh: () -> Unit,
     onSetup: () -> Unit,
+    onOpenPlayStore: () -> Unit = {},
+    onSetupAnyway: () -> Unit = {},
     onPair: () -> Unit,
     onTogglePresence: (Boolean) -> Unit,
     onCommand: (Int, String) -> Unit = { _, _ -> },
@@ -65,6 +67,13 @@ fun WearvianApp(
                     Title("wearvian")
                     Caption("Set up this watch as your Rivian phone key.")
                     ActionButton("Set up", onSetup)
+                }
+
+                Phase.NEEDS_COMPANION -> {
+                    Title("Get the phone app")
+                    Caption(state.detail ?: "Install wearvian on your phone to finish setup.")
+                    ActionButton("Open Play Store", onOpenPlayStore)
+                    SecondaryButton("It's installed", onSetupAnyway)
                 }
 
                 Phase.AWAITING_COMPANION -> {
@@ -109,6 +118,24 @@ private fun ActionButton(text: String, onClick: () -> Unit) {
         colors = ChipDefaults.primaryChipColors(),
         shape = RoundedCornerShape(8.dp),
         modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+/** Quieter companion to [ActionButton] for the less likely choice on a screen. */
+@Composable
+private fun SecondaryButton(text: String, onClick: () -> Unit) {
+    Chip(
+        onClick = onClick,
+        label = {
+            Text(
+                text = text,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        colors = ChipDefaults.secondaryChipColors(),
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
     )
 }
 
